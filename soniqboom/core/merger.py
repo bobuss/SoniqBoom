@@ -172,6 +172,26 @@ def _do_merge(data_dir: Path) -> int:
         return _do_merge_locked(data_dir)
 
 
+def _do_merge_isolated(data_dir: Path) -> int:
+    """``_do_merge`` in a throwaway process: a merge parses the whole snapshot
+    (~1.5 GB of Python objects on a 500k-track library) and the allocator
+    never gives that back, so the long-lived merger would hold it forever."""
+    import subprocess
+    import sys
+    code = ("import sys; from pathlib import Path; "
+            "from soniqboom.core.merger import _do_merge; "
+            "sys.exit(min(_do_merge(Path(sys.argv[1])), 250))")
+    try:
+        res = subprocess.run([sys.executable, "-c", code, str(data_dir)],
+                             timeout=_MERGE_CHILD_TIMEOUT_S, check=False)
+        if res.returncode > 250 or res.returncode < 0:
+            raise RuntimeError(f"exit code {res.returncode}")
+        return res.returncode
+    except Exception as exc:                                # noqa: BLE001
+        log.warning("Merger: isolated merge failed (%r) - merging in-process", exc)
+        return _do_merge(data_dir)
+
+
 def _parse_aof(data: bytes) -> list[tuple[int, dict]]:
     """The AOF records in ``data`` as ``(end offset, record)`` — a corrupt
     line is skipped with a warning."""
@@ -424,7 +444,7 @@ def merger_loop(data_dir_str: str, interval: int = 120,
         if not due():
             continue
         try:
-            n = _do_merge(data_dir)
+            n = _do_merge_isolated(data_dir)
             due.merged()
             if n:
                 log.info("Merger: applied %d AOF entries", n)
@@ -432,7 +452,7 @@ def merger_loop(data_dir_str: str, interval: int = 120,
             log.exception("Merger error")
 
     try:
-        n = _do_merge(data_dir)
+        n = _do_merge_isolated(data_dir)
         if n:
             log.info("Merger final: applied %d AOF entries", n)
     except Exception:
