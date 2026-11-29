@@ -208,6 +208,27 @@ class _PairFinishBody(BaseModel):
                            description="The 4-digit code shown on the AirPlay device.")
 
 
+# An unpaired AirPlay device never gets a connected session controller (connect
+# fails with "pairing required"), so pairing keeps its own controller per target.
+_pair_controllers: dict[str, object] = {}
+
+
+async def _airplay_pair_controller(target, create: bool):
+    session = await cast_session.get_session(target)
+    controller = getattr(session, "_controller", None)
+    if controller is not None and hasattr(controller, "begin_pair"):
+        return controller
+    controller = _pair_controllers.get(target.id)
+    if controller is None and create:
+        try:
+            from soniqboom.core.cast_airplay import AirPlayController
+        except ImportError:
+            return None
+        controller = AirPlayController(identifier=target.id, target_id=target.id)
+        _pair_controllers[target.id] = controller
+    return controller
+
+
 @router.post("/airplay/pair/begin")
 async def cast_airplay_pair_begin(
     body: _PairBeginBody, user = Depends(require_user),
@@ -226,9 +247,8 @@ async def cast_airplay_pair_begin(
     # Get-or-create the controller for this target via the session
     # layer — we want the SAME controller instance for begin and finish
     # so the pair_handler state survives between requests.
-    session = await cast_session.get_session(target)
-    controller = getattr(session, "_controller", None)
-    if controller is None or not hasattr(controller, "begin_pair"):
+    controller = await _airplay_pair_controller(target, create=True)
+    if controller is None:
         raise HTTPException(
             501,
             "AirPlay support isn't enabled on the server. "
@@ -264,13 +284,9 @@ async def cast_airplay_pair_finish(
     if target.protocol != "airplay":
         raise HTTPException(400, "Pairing is only meaningful for AirPlay targets.")
 
-    session = await cast_session.get_session(target)
-    controller = getattr(session, "_controller", None)
-    if controller is None or not hasattr(controller, "finish_pair"):
-        raise HTTPException(
-            501,
-            "AirPlay support isn't enabled on the server.",
-        )
+    controller = await _airplay_pair_controller(target, create=False)
+    if controller is None:
+        raise HTTPException(409, "No pairing session in progress - start pairing again.")
 
     try:
         from soniqboom.core.cast_airplay import PairingError
@@ -292,6 +308,7 @@ async def cast_airplay_pair_finish(
     except Exception:
         log.exception("airplay pair/finish failed for target=%s", body.target_id)
         raise HTTPException(502, "Couldn't complete AirPlay pairing — see server log.")
+    _pair_controllers.pop(body.target_id, None)
     return {"ok": True, **result}
 
 
